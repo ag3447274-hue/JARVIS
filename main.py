@@ -1,5 +1,5 @@
 """
-J.A.R.V.I.S. - Just A Rather Very Intelligent System   (v2)
+J.A.R.V.I.S. - Just A Rather Very Intelligent System   (v3.1)
 Owner: Ansh
 
 What is inside this single file
@@ -14,6 +14,12 @@ What is inside this single file
 7. Code helper    - "write code <what you want>"  -> saved in jarvis_workspace/ (never auto-run)
 8. Research       - "research <topic>"  (Gemini + Google Search)
 9. Screen help    - "explain screen"  (screenshot -> Gemini, only after you confirm)
+10. Reminders     - "remind me in 10 minutes to ..."  /  "timer 5 minutes"
+11. HUD           - "hud on"  (local dashboard page, needs hud.html)
+12. Phone link    - Telegram bot ("phone setup", "phone on")
+13. Audit log     - "show log" (what JARVIS did, who asked, allowed or blocked)
+14. Online voice  - "voice engine edge" (free Microsoft neural voices, Hindi too)
+15. Dev review    - "review project" (AI reads main.py and writes a report, changes nothing)
 
 Setup (one time)
 ----------------
@@ -39,6 +45,8 @@ import base64
 import io
 import time
 import difflib
+import asyncio
+import tempfile
 import threading
 import secrets
 import collections
@@ -69,6 +77,11 @@ try:
     import winsound
 except ImportError:
     winsound = None
+
+try:
+    import edge_tts
+except ImportError:
+    edge_tts = None
 
 
 # ======================================================
@@ -194,6 +207,95 @@ def emit(text):
 
 
 # ======================================================
+# AUDIT LOG (what JARVIS did, who asked, allowed or blocked)
+# ======================================================
+
+AUDIT_FILE = "audit.log"
+AUDIT_MAX_BYTES = 1_000_000
+AUDIT_LOCK = threading.Lock()
+
+
+def audit(source, action, detail="", outcome="ok"):
+    """Adds one line to jarvis_data/audit.log. Passwords, OTPs and ID numbers are never written."""
+    try:
+        detail = str(detail).replace("\n", " ")[:200]
+
+        if looks_sensitive(detail):
+            detail = "[redacted]"
+
+        entry = {
+            "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "source": source,
+            "action": action,
+            "detail": detail,
+            "outcome": outcome,
+        }
+
+        with AUDIT_LOCK:
+            path = data_path(AUDIT_FILE)
+
+            if os.path.exists(path) and os.path.getsize(path) > AUDIT_MAX_BYTES:
+                os.replace(path, path + ".old")
+
+            with open(path, "a", encoding="utf-8") as file:
+                file.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+    except Exception:
+        pass
+
+
+def audit_show(only_blocked=False, limit=15):
+    path = data_path(AUDIT_FILE)
+
+    try:
+        with open(path, "r", encoding="utf-8") as file:
+            lines = file.readlines()[-400:]
+    except OSError:
+        speak("Audit log abhi khaali hai.")
+        return
+
+    entries = []
+
+    for line in lines:
+        try:
+            entries.append(json.loads(line))
+        except ValueError:
+            continue
+
+    if only_blocked:
+        entries = [e for e in entries if str(e.get("outcome", "")).startswith("blocked")]
+
+    if not entries:
+        speak("Koi blocked entry nahi mili." if only_blocked else "Audit log abhi khaali hai.")
+        return
+
+    speak(f"Last {min(limit, len(entries))} entries:")
+
+    for entry in entries[-limit:]:
+        emit(
+            f"{entry.get('time', '')[11:]} [{entry.get('source', '')}] "
+            f"{entry.get('action', '')}: {entry.get('detail', '')} -> {entry.get('outcome', '')}"
+        )
+
+
+def audit_clear():
+    path = data_path(AUDIT_FILE)
+
+    if not os.path.exists(path):
+        speak("Audit log pehle se khaali hai.")
+        return
+
+    if confirm("JARVIS: Poora audit log delete karun? (yes/no): "):
+        try:
+            os.remove(path)
+            speak("Audit log delete ho gaya.")
+        except OSError:
+            speak("Audit log delete nahi ho paya.")
+    else:
+        speak("Cancelled.")
+
+
+# ======================================================
 # VOICE OUTPUT (Windows SAPI)
 # ======================================================
 
@@ -267,7 +369,88 @@ def clean_for_speech(text):
     return text
 
 
+# ---------- Optional online voice (edge-tts: free Microsoft neural voices) ----------
+
+EDGE_VOICES = {
+    "swara": "hi-IN-SwaraNeural",
+    "madhur": "hi-IN-MadhurNeural",
+    "neerja": "en-IN-NeerjaNeural",
+    "prabhat": "en-IN-PrabhatNeural",
+}
+EDGE_STATE = {"failures": 0, "broken": False}
+
+
+def edge_voice_name():
+    return get_setting("edge_voice", EDGE_VOICES["swara"])
+
+
+def edge_active():
+    return (
+        edge_tts is not None
+        and get_setting("voice_engine", "sapi") == "edge"
+        and not EDGE_STATE["broken"]
+        and hasattr(ctypes, "windll")
+    )
+
+
+def edge_rate_text():
+    steps = int(get_setting("voice_rate", 0))
+    return f"{steps * 10:+d}%"
+
+
+def play_mp3(path):
+    """Plays an mp3 with the player built into Windows (no extra library)."""
+    winmm = ctypes.windll.winmm
+    alias = f"jarvis{threading.get_ident()}"
+
+    if winmm.mciSendStringW(f'open "{path}" type mpegvideo alias {alias}', None, 0, None) != 0:
+        return False
+
+    try:
+        return winmm.mciSendStringW(f"play {alias} wait", None, 0, None) == 0
+    finally:
+        winmm.mciSendStringW(f"close {alias}", None, 0, None)
+
+
+async def edge_save(text, path):
+    communicate = edge_tts.Communicate(text, edge_voice_name(), rate=edge_rate_text())
+    await asyncio.wait_for(communicate.save(path), timeout=20)
+
+
+def edge_speak(text):
+    """Speaks with the online voice. Returns True if it worked."""
+    path = os.path.join(tempfile.gettempdir(), f"jarvis_tts_{os.getpid()}_{threading.get_ident()}.mp3")
+
+    try:
+        asyncio.run(edge_save(text, path))
+
+        if not play_mp3(path):
+            raise RuntimeError("mp3 play failed")
+
+        EDGE_STATE["failures"] = 0
+        return True
+
+    except Exception as error:
+        EDGE_STATE["failures"] += 1
+        print(f"JARVIS: (Online voice problem: {str(error)[:80]})")
+
+        if EDGE_STATE["failures"] >= 3:
+            EDGE_STATE["broken"] = True
+            print("JARVIS: (Online voice band kar di, Windows voice use hogi. Dobara try: voice engine edge)")
+
+        return False
+
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
 def voice_is_hindi():
+    if edge_active():
+        return edge_voice_name().lower().startswith("hi-")
+
     if threading.current_thread() is threading.main_thread():
         return current_voice_is_hindi()
 
@@ -306,6 +489,32 @@ def speak_from_thread(text):
         pass
 
 
+def speak_aloud(text, speech=None):
+    """Speaks with the chosen engine: online voice first (if selected), else the Windows voice."""
+    if not VOICE_ENABLED:
+        return
+
+    chosen = clean_for_speech(speech if (speech and voice_is_hindi()) else text)
+
+    if not chosen:
+        return
+
+    if edge_active():
+        if edge_speak(chosen):
+            return
+
+        chosen = clean_for_speech(text)      # Windows voice cannot read Devanagari
+
+        if not chosen:
+            return
+
+    if threading.current_thread() is threading.main_thread():
+        if speaker is not None:
+            speaker.Speak(chosen)
+    else:
+        speak_from_thread(chosen)
+
+
 def speak(text, speech=None):
     """Print JARVIS's reply and also speak it aloud (if voice is on).
 
@@ -322,20 +531,11 @@ def speak(text, speech=None):
     if getattr(THREAD_LOCAL, "silent", False):
         return
 
-    if VOICE_ENABLED and speaker is not None:
-        to_say = speech if (speech and voice_is_hindi()) else text
-        to_say = clean_for_speech(to_say)
-
-        if not to_say:
-            return
-
+    if VOICE_ENABLED and (speaker is not None or edge_active()):
         STATE["status"] = "speaking"
 
         try:
-            if threading.current_thread() is threading.main_thread():
-                speaker.Speak(to_say)
-            else:
-                speak_from_thread(to_say)
+            speak_aloud(text, speech)
         except Exception:
             print("JARVIS: (Voice error - continuing in text mode.)")
         finally:
@@ -867,7 +1067,7 @@ def notify_reminder(item, late=False):
         except Exception:
             pass
 
-    speak_from_thread(clean_for_speech(f"Reminder: {text}"))
+    speak_aloud(f"Reminder: {text}")
     push_phone(message)
 
 
@@ -1016,7 +1216,7 @@ def extract_text(data):
     return text
 
 
-def gemini_generate(payload, models=None):
+def gemini_generate(payload, models=None, timeout=45):
     """Try the main model first, then the fallbacks. Returns (text, model_used, raw_data)."""
     if not get_api_key():
         raise BrainError("no_key", "GEMINI_API_KEY missing")
@@ -1026,7 +1226,7 @@ def gemini_generate(payload, models=None):
 
     for model in models:
         try:
-            data = gemini_post(model, payload)
+            data = gemini_post(model, payload, timeout)
         except BrainError as error:
             last_error = error
 
@@ -1224,26 +1424,32 @@ def execute_brain_result(result):
     reply = result["reply"]
     speech = result["speech"]
     source = getattr(THREAD_LOCAL, "source", "local")     # local / hud / phone
+    who = "ai/" + source
 
     if action == "run_command":
         command = match_allowed_command(argument)
 
         if command in SAFE_COMMANDS:
+            audit(who, "run_command", command, "run")
             handle_builtin(command, command)
 
         elif command in CONFIRM_COMMANDS:
             if source != "local":
+                audit(who, "run_command", command, "blocked (needs the PC keyboard)")
                 speak("Ye command sirf seedhe PC se chalta hai.")
             else:
                 if reply:
                     speak(reply, speech)
 
                 if confirm(f"JARVIS: Run '{command}'? (yes/no): "):
+                    audit(who, "run_command", command, "confirmed and run")
                     handle_builtin(command, command)
                 else:
+                    audit(who, "run_command", command, "cancelled")
                     speak("Cancelled.")
 
         else:
+            audit(who, "run_command", argument, "blocked (not allowed)")
             print(f"JARVIS: (I am not allowed to run '{argument}'.)")
 
             if not reply:
@@ -1253,8 +1459,11 @@ def execute_brain_result(result):
 
     elif action == "web_search" and argument:
         if source == "phone":
+            audit(who, "web_search", argument, "blocked (phone)")
             speak("Phone se browser kholna band hai.")
         else:
+            audit(who, "web_search", argument, "ok")
+
             if reply:
                 speak(reply, speech)
 
@@ -1262,11 +1471,15 @@ def execute_brain_result(result):
 
     elif action == "open_website":
         if source == "phone":
+            audit(who, "open_website", argument, "blocked (phone)")
             speak("Phone se browser kholna band hai.")
         elif open_url_safely(argument):
+            audit(who, "open_website", argument, "ok")
+
             if reply:
                 speak(reply, speech)
         else:
+            audit(who, "open_website", argument, "blocked (invalid address)")
             speak("Ye website address valid nahi lag raha.")
 
     elif action == "reminder":
@@ -1278,16 +1491,22 @@ def execute_brain_result(result):
             seconds = 0
 
         if not (1 <= seconds <= MAX_REMINDER_SECONDS):
+            audit(who, "reminder", argument, "blocked (bad time)")
             speak("Reminder ka time samajh nahi aaya. Aise likho: remind me in 10 minutes to drink water.")
         elif reminder_add(seconds, message.strip() or "Reminder") is None:
+            audit(who, "reminder", argument, "blocked (too many)")
             speak("Bahut saare reminders pending hain.")
-        elif reply:
-            speak(reply, speech)
         else:
-            speak(f"Theek hai, reminder set {describe_when(seconds)}.")
+            audit(who, "reminder", argument, "ok")
+
+            if reply:
+                speak(reply, speech)
+            else:
+                speak(f"Theek hai, reminder set {describe_when(seconds)}.")
 
     elif action == "remember":
         ok, message = memory_add(argument)
+        audit(who, "remember", argument, "ok" if ok else "blocked (not saved)")
 
         if ok and reply:
             speak(reply, speech)
@@ -1599,6 +1818,87 @@ def explain_screen(question=""):
 
 
 # ======================================================
+# DEVELOPER MODE (read-only review of JARVIS's own code)
+# ======================================================
+
+def review_project():
+    """The AI reads main.py and hud.html and writes a report. It changes NOTHING."""
+    if not brain_available():
+        speak("Review ke liye AI brain chahiye. .env mein GEMINI_API_KEY daalo.")
+        return
+
+    sources = []
+
+    for name, path in (("main.py", os.path.abspath(__file__)), ("hud.html", HUD_FILE)):
+        try:
+            with open(path, "r", encoding="utf-8") as file:
+                sources.append((name, file.read()))
+        except OSError:
+            continue
+
+    if not sources:
+        speak("Project files nahi mili.")
+        return
+
+    total = sum(len(text) for name, text in sources)
+
+    if total > 400000:
+        speak("Project review ke liye bahut bada hai.")
+        return
+
+    names = ", ".join(f"{name} ({len(text) // 1000} KB)" for name, text in sources)
+    print(f"JARVIS: Ye files Google ke Gemini ko bheji jayengi: {names}")
+    print("JARVIS: .env, API keys aur jarvis_data kabhi nahi bheje jaate. Free tier ka data Google use kar sakta hai.")
+
+    if not confirm("JARVIS: Continue? (yes/no): "):
+        audit("local", "review project", "", "cancelled")
+        speak("Cancelled.")
+        return
+
+    code_text = "\n\n".join(f"===== FILE: {name} =====\n{text}" for name, text in sources)
+
+    prompt = (
+        "You are a senior Python engineer reviewing a personal AI assistant project written by a student "
+        "(main.py plus hud.html). Write a prioritized review in simple Hinglish (Hindi words in English letters). "
+        "Sections: 1) Top 5 bugs or risks (name the exact function for each), 2) Security concerns, "
+        "3) Structure and maintainability (suggest how to split main.py into modules), 4) Quick wins "
+        "(small safe changes). Rules: mention only functions that really exist in the code, say clearly when you "
+        "are unsure, write at most 12 lines of code in total, no marketing language. Output plain markdown.\n\n"
+        + code_text
+    )
+
+    speak("Code review chal raha hai, thoda time lagega...")
+    audit("local", "review project", names, "sent to Gemini")
+
+    try:
+        text, model, data = gemini_generate(
+            {"contents": [{"role": "user", "parts": [{"text": prompt}]}]},
+            models=model_chain(get_code_model()),
+            timeout=120,
+        )
+    except BrainError as error:
+        report_brain_error(error)
+        return
+
+    os.makedirs(WORKSPACE_DIR, exist_ok=True)
+    path = unique_path(WORKSPACE_DIR, "review_" + datetime.now().strftime("%Y%m%d_%H%M") + ".md")
+
+    try:
+        with open(path, "w", encoding="utf-8", newline="\n") as file:
+            file.write(text + "\n")
+    except OSError:
+        speak("Report save nahi ho payi.")
+        print(text)
+        return
+
+    speak(f"Review ready. Report saved as {os.path.basename(path)} in jarvis_workspace. Maine kuch change nahi kiya.")
+    print("-" * 40)
+    print(text)
+    print("-" * 40)
+    print("JARVIS: Ye AI ki raay hai. Kisi bhi change se pehle khud check kar aur git commit kar le.")
+
+
+# ======================================================
 # VOICE INPUT
 # ======================================================
 
@@ -1750,6 +2050,10 @@ HELP_COMMANDS = [
     "wake word on | wake word off",
     "voice on | voice off | list voices | use voice <number> | hindi voice",
     "voice speed fast | normal | slow",
+    "voice engine edge | voice engine sapi | edge voice swara/madhur/neerja/prabhat | edge voices",
+    "--- Developer and security ---",
+    "review project   (AI reads main.py and writes a report, changes nothing)",
+    "show log | show log blocked | clear log",
     "--- Reminders, dashboard, phone ---",
     "remind me in 10 minutes to <task> | remind me at 6:30 pm to <task> | timer 5 minutes",
     "10 minute baad paani peena yaad dilana | show reminders | cancel reminder <n>",
@@ -1881,6 +2185,22 @@ def handle_builtin(command, raw=None):
             speak(f"AI model set to {argument.strip()}.")
         return True
 
+    argument = after_prefix(command, raw, ("edge voice ",))
+    if argument is not None:
+        name = argument.strip()
+        full = EDGE_VOICES.get(name.lower())
+
+        if full is None and re.fullmatch(r"[a-z]{2,3}-[A-Z]{2}-\w+Neural", name):
+            full = name
+
+        if full is None:
+            speak("Naam likho: swara, madhur, neerja ya prabhat. 'edge voices' se poori list dekh sakte ho.")
+        else:
+            set_setting("edge_voice", full)
+            audit("local", "edge voice", full, "ok")
+            speak(f"Online voice set to {full}.")
+        return True
+
     argument = after_prefix(command, raw, ("use voice ",))
     if argument is not None:
         voices = get_voice_list()
@@ -1977,6 +2297,8 @@ def handle_builtin(command, raw=None):
         print("Code model:", get_code_model())
         print("Listening language:", get_setting("listen_lang", "en-IN"))
         print("AI debug:", get_setting("ai_debug", False))
+        print("Voice engine:", get_setting("voice_engine", "sapi"), "| online voice:", edge_voice_name(),
+              "| edge-tts installed:", edge_tts is not None, "| online voice disabled this session:", EDGE_STATE["broken"])
         print("Voice installed:", speaker is not None, "| Hindi voice selected:", current_voice_is_hindi())
         print("Memory items:", len(load_memory()), "| Tasks:", len(load_tasks()))
 
@@ -1984,6 +2306,56 @@ def handle_builtin(command, raw=None):
         turn_on = command.endswith("on")
         set_setting("ai_debug", turn_on)
         speak("AI debug on. Ab AI ka raw jawab bhi dikhega." if turn_on else "AI debug off.")
+
+    elif command == "voice engine edge":
+        if edge_tts is None:
+            speak("Online voice ke liye ye chalao: pip install edge-tts")
+        elif not hasattr(ctypes, "windll"):
+            speak("Ye feature sirf Windows pe chalta hai.")
+        else:
+            set_setting("voice_engine", "edge")
+            EDGE_STATE["failures"] = 0
+            EDGE_STATE["broken"] = False
+            audit("local", "voice engine", "edge", "ok")
+            speak(
+                "Online voice on. Ye Microsoft ki free neural awaaz hai, internet chahiye.",
+                "ऑनलाइन वॉयस चालू। ये माइक्रोसॉफ्ट की मुफ़्त न्यूरल आवाज़ है, इंटरनेट चाहिए।",
+            )
+
+    elif command == "voice engine sapi":
+        set_setting("voice_engine", "sapi")
+        audit("local", "voice engine", "sapi", "ok")
+        speak("Windows voice on.")
+
+    elif command == "edge voices":
+        if edge_tts is None:
+            speak("Online voice ke liye ye chalao: pip install edge-tts")
+        else:
+            try:
+                voices = asyncio.run(edge_tts.list_voices())
+            except Exception as error:
+                speak("Voices ki list nahi mil payi. Internet check karo.")
+                print(str(error)[:100])
+            else:
+                shown = [v for v in voices if v.get("Locale") in ("hi-IN", "en-IN")]
+                speak(f"{len(shown)} Hindi aur Indian English voices mili:")
+
+                for voice in shown:
+                    emit(f"- {voice.get('ShortName')} ({voice.get('Gender')})")
+
+                print("Use: edge voice swara | madhur | neerja | prabhat  (ya poora naam)")
+
+    elif command in ("review project", "developer review"):
+        review_project()
+
+    elif command in ("show log", "audit log", "show audit log"):
+        audit_show()
+
+    elif command in ("show log blocked", "show blocked", "blocked log"):
+        audit_show(only_blocked=True)
+
+    elif command in ("clear log", "clear audit log"):
+        audit_clear()
 
     elif command == "ai models":
         list_gemini_models()
@@ -2282,6 +2654,7 @@ def handle_builtin(command, raw=None):
 
             try:
                 os.mkdir(new_folder)
+                audit("local", "create folder", new_folder, "ok")
                 speak("Folder created successfully.")
 
             except FileExistsError:
@@ -2317,6 +2690,7 @@ def handle_builtin(command, raw=None):
                 with open(new_file, "x", encoding="utf-8") as file:
                     file.write("")
 
+                audit("local", "create file", new_file, "ok")
                 speak("File created successfully.")
 
             except FileExistsError:
@@ -2361,6 +2735,7 @@ def handle_builtin(command, raw=None):
                 with open(file_path, "a", encoding="utf-8") as file:
                     file.write(content + "\n")
 
+                audit("local", "write to file", file_path, "ok")
                 speak("Text added successfully.")
 
             except OSError:
@@ -2390,6 +2765,7 @@ def handle_builtin(command, raw=None):
             else:
                 try:
                     shutil.copy2(source_path, destination_path)
+                    audit("local", "copy file", f"{source_path} -> {destination_path}", "ok")
                     speak("File copied successfully.")
 
                 except OSError:
@@ -2419,6 +2795,7 @@ def handle_builtin(command, raw=None):
             else:
                 try:
                     shutil.move(source_path, destination_path)
+                    audit("local", "move file", f"{source_path} -> {destination_path}", "ok")
                     speak("File moved successfully.")
 
                 except OSError:
@@ -2440,12 +2817,14 @@ def handle_builtin(command, raw=None):
             if confirmation == "yes":
                 try:
                     os.remove(file_path)
+                    audit("local", "delete file", file_path, "ok")
                     speak("File deleted successfully.")
 
                 except OSError:
                     speak("Unable to delete the file.")
 
             else:
+                audit("local", "delete file", file_path, "cancelled")
                 speak("File deletion cancelled.")
 
         else:
@@ -2473,6 +2852,7 @@ def handle_builtin(command, raw=None):
                 else:
                     try:
                         os.rename(file_path, new_path)
+                        audit("local", "rename file", f"{file_path} -> {new_path}", "ok")
                         speak("File renamed successfully.")
 
                     except OSError:
@@ -2535,6 +2915,7 @@ def handle_builtin(command, raw=None):
                 else:
                     try:
                         os.rename(folder_path, new_path)
+                        audit("local", "rename folder", f"{folder_path} -> {new_path}", "ok")
                         speak("Folder renamed successfully.")
 
                     except OSError:
@@ -2865,6 +3246,7 @@ def process_input(raw):
         return True
 
     log_event("You", raw)
+    audit("voice" if IN_VOICE_MODE else "typed", "command", raw)
 
     if try_quick_calculation(command):
         return True
@@ -2952,6 +3334,7 @@ def process_remote(text, source):
         THREAD_LOCAL.silent = (source == "phone")
         THREAD_LOCAL.source = source
         log_event(f"You ({source})", text)
+        audit(source, "command", text, "allowed" if remote_command_allowed(text.lower()) else "not in safe list")
 
         try:
             command = text.lower()
@@ -3167,6 +3550,7 @@ def hud_start():
         return False
 
     threading.Thread(target=HUD_SERVER.serve_forever, daemon=True).start()
+    audit("local", "hud on", f"port {HUD_PORT}", "ok")
     speak("HUD on. Browser mein dashboard khul raha hai.")
     print(hud_url())
     print("(Full screen ke liye us page pe F11 dabao.)")
@@ -3184,6 +3568,7 @@ def hud_stop():
     HUD_SERVER.shutdown()
     HUD_SERVER.server_close()
     HUD_SERVER = None
+    audit("local", "hud off", "", "ok")
     speak("HUD off.")
 
 
@@ -3364,6 +3749,7 @@ def phone_start():
     PHONE_STOP.clear()
     PHONE_THREAD = threading.Thread(target=phone_loop, daemon=True)
     PHONE_THREAD.start()
+    audit("local", "phone on", "", "ok")
     speak("Phone control on. Telegram bot ko message bhejo.")
     phone_send(phone_chat_id(), "JARVIS phone link ON. 'help' likho.")
 
@@ -3374,6 +3760,7 @@ def phone_stop():
         return
 
     PHONE_STOP.set()
+    audit("local", "phone off", "", "ok")
     speak("Phone control off.")
 
 
@@ -3386,7 +3773,7 @@ def start_jarvis():
     start_reminder_thread()
 
     print("=" * 35)
-    print("       J.A.R.V.I.S.   v2")
+    print("       J.A.R.V.I.S.   v3.1")
     print("=" * 35)
     speak("JARVIS is online!")
 
